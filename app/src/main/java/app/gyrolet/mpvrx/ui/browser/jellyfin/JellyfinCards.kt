@@ -81,6 +81,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -1168,12 +1169,17 @@ fun JellyfinRowSkeleton(
 
   val baseColor = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.6f)
   val shimmerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.9f)
-  val shimmerBrush =
-    Brush.linearGradient(
-      colors = listOf(baseColor, shimmerColor, baseColor),
-      start = Offset(shimmerTranslate.value - 300f, 0f),
-      end = Offset(shimmerTranslate.value, 0f),
-    )
+  // Read the sweep while drawing so the placeholders redraw each frame without recomposing the row.
+  val shimmerFill =
+    Modifier.drawBehind {
+      drawRect(
+        Brush.linearGradient(
+          colors = listOf(baseColor, shimmerColor, baseColor),
+          start = Offset(shimmerTranslate.value - 300f, 0f),
+          end = Offset(shimmerTranslate.value, 0f),
+        ),
+      )
+    }
 
   Column(
     modifier = modifier.fillMaxWidth(),
@@ -1204,7 +1210,7 @@ fun JellyfinRowSkeleton(
                 .fillMaxWidth()
                 .aspectRatio(aspectRatio)
                 .clip(RoundedCornerShape(8.dp))
-                .background(shimmerBrush),
+                .then(shimmerFill),
           )
           Spacer(Modifier.height(8.dp))
           Box(
@@ -1213,7 +1219,7 @@ fun JellyfinRowSkeleton(
                 .fillMaxWidth(0.7f)
                 .height(14.dp)
                 .clip(RoundedCornerShape(4.dp))
-                .background(shimmerBrush),
+                .then(shimmerFill),
           )
           Spacer(Modifier.height(4.dp))
           Box(
@@ -1222,7 +1228,7 @@ fun JellyfinRowSkeleton(
                 .fillMaxWidth(0.4f)
                 .height(12.dp)
                 .clip(RoundedCornerShape(4.dp))
-                .background(shimmerBrush),
+                .then(shimmerFill),
           )
         }
       }
@@ -1547,8 +1553,7 @@ fun JellyfinPosterCard(
       }
 
       // Top badge: Quality on left
-      val posterQualityBadges = remember(item.videoResolution, item.videoHdrType) { item.qualityFormatBadges() }
-      if (posterQualityBadges.isNotEmpty()) {
+      item.qualityBadge?.let { qBadge ->
         Surface(
           shape = RoundedCornerShape(4.dp),
           color = Color.Black.copy(alpha = 0.7f),
@@ -1557,33 +1562,13 @@ fun JellyfinPosterCard(
               .align(Alignment.TopStart)
               .padding(6.dp),
         ) {
-          MediaFormatBadges(
-            badges = posterQualityBadges,
-            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
-            foreground = Color.White,
-            background = Color.Black,
-            logoHeight = 11.dp,
-            badgeSpacing = 4.dp,
+          Text(
+            text = qBadge,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+            // Always-dark accent: colorScheme.primary is too dark for the black scrim in light mode.
+            color = (LocalDarkAppColorScheme.current ?: MaterialTheme.colorScheme).primary,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
           )
-        }
-      } else {
-        item.qualityBadge?.let { qBadge ->
-          Surface(
-            shape = RoundedCornerShape(4.dp),
-            color = Color.Black.copy(alpha = 0.7f),
-            modifier =
-              Modifier
-                .align(Alignment.TopStart)
-                .padding(6.dp),
-          ) {
-            Text(
-              text = qBadge,
-              style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
-              // Always-dark accent: colorScheme.primary is too dark for the black scrim in light mode.
-              color = (LocalDarkAppColorScheme.current ?: MaterialTheme.colorScheme).primary,
-              modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
-            )
-          }
         }
       }
 
@@ -2154,7 +2139,7 @@ fun JellyfinEpisodeCard(
   val hasOwnImage = !item.primaryImageTag.isNullOrBlank()
   val fallbackSeriesImage =
     !hasOwnImage && !item.seriesId.isNullOrBlank() && !item.seriesPrimaryImageTag.isNullOrBlank()
-  val imageItemId = if (fallbackSeriesImage) item.seriesId!! else item.id
+  val imageItemId = if (fallbackSeriesImage) item.seriesId else item.id
   val imageTag = if (fallbackSeriesImage) item.seriesPrimaryImageTag else item.primaryImageTag
 
   val imageUrl =
