@@ -17,9 +17,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
-import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -51,6 +49,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -71,6 +70,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.NavBackStack
 import androidx.navigation3.runtime.rememberNavBackStack
 import app.gyrolet.mpvrx.preferences.AppearancePreferences
+import app.gyrolet.mpvrx.preferences.BrowserPreferences
 import app.gyrolet.mpvrx.preferences.GesturePreferences
 import app.gyrolet.mpvrx.preferences.preference.collectAsState
 import app.gyrolet.mpvrx.presentation.Screen
@@ -84,6 +84,7 @@ import app.gyrolet.mpvrx.ui.browser.TvSideNavigationDefaults
 import app.gyrolet.mpvrx.ui.browser.components.MiniPlayer
 import app.gyrolet.mpvrx.ui.browser.recentlyplayed.RecentlyPlayedScreen
 import app.gyrolet.mpvrx.ui.browser.rememberMiniPlayerShape
+import app.gyrolet.mpvrx.ui.browser.states.PlayStoreWelcomeDialog
 import app.gyrolet.mpvrx.ui.player.InAppMusicPlayerSheet
 import app.gyrolet.mpvrx.ui.player.LocalInAppMusicSheet
 import app.gyrolet.mpvrx.ui.player.PlayerSheetDestination
@@ -96,6 +97,7 @@ import app.gyrolet.mpvrx.ui.player.playerSheetMiniPlacement
 import app.gyrolet.mpvrx.ui.player.rememberInAppMusicSheetState
 import app.gyrolet.mpvrx.ui.remote.RemotePairingPrompt
 import app.gyrolet.mpvrx.ui.theme.AppMotion
+import app.gyrolet.mpvrx.utils.enableEdgeToEdgeCompat
 import app.gyrolet.mpvrx.ui.theme.AppWallpaperHost
 import app.gyrolet.mpvrx.ui.theme.DarkMode
 import app.gyrolet.mpvrx.ui.theme.MpvrxTheme
@@ -134,6 +136,7 @@ private const val NON_VULKAN_NOTICE_SHOWN = "non_vulkan_notice_shown"
  */
 open class MainActivity : AppCompatActivity() {
   private val appearancePreferences by inject<AppearancePreferences>()
+  private val browserPreferences by inject<BrowserPreferences>()
   private val gesturePreferences by inject<GesturePreferences>()
   private var appliedEdgeToEdgeDarkMode: Boolean? = null
   private var openUpdateSheet by mutableStateOf(false)
@@ -370,16 +373,8 @@ open class MainActivity : AppCompatActivity() {
   private fun applyEdgeToEdge(isDarkMode: Boolean) {
     if (appliedEdgeToEdgeDarkMode == isDarkMode) return
 
-    val synchronizedBarStyle =
-      SystemBarStyle.auto(
-        // Fully transparent so the wallpaper is visible behind the status/navigation bars.
-        lightScrim = android.graphics.Color.TRANSPARENT,
-        darkScrim = android.graphics.Color.TRANSPARENT,
-      ) { isDarkMode }
-    enableEdgeToEdge(
-      statusBarStyle = synchronizedBarStyle,
-      navigationBarStyle = synchronizedBarStyle,
-    )
+    // Fully transparent so the wallpaper is visible behind the status/navigation bars.
+    enableEdgeToEdgeCompat(isDarkMode)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       // In three-button navigation Android applies a contrast scrim behind the
       // system buttons. Gesture navigation remains transparent where supported.
@@ -674,6 +669,15 @@ open class MainActivity : AppCompatActivity() {
             )
           }
           PlayerSheetTransitionOverlay(PlayerSheetDestination.MINI, Modifier.matchParentSize())
+        }
+      }
+
+      if (BuildConfig.IS_PLAY_STORE_BUILD) {
+        val onboardingCompleted by browserPreferences.onboardingCompleted.collectAsState()
+        // Only show the welcome when setup finishes during this navigation session.
+        var showWelcomeAfterSetup by rememberSaveable { mutableStateOf(!onboardingCompleted) }
+        if (onboardingCompleted && showWelcomeAfterSetup && typedBackstack.lastOrNull() == MainScreen) {
+          PlayStoreWelcomeDialog(onDismiss = { showWelcomeAfterSetup = false })
         }
       }
 

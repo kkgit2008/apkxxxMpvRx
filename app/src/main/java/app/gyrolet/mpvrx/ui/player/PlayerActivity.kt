@@ -38,8 +38,6 @@ import android.view.WindowManager
 import android.view.animation.PathInterpolator
 import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedCallback
-import androidx.activity.SystemBarStyle
-import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.animation.core.animateFloatAsState
@@ -126,6 +124,7 @@ import app.gyrolet.mpvrx.ui.theme.MpvrxTheme
 import app.gyrolet.mpvrx.ui.torrent.torrentSelectionActivityClass
 import app.gyrolet.mpvrx.ui.tv.startForResultOrToast
 import app.gyrolet.mpvrx.utils.device.DeviceFormFactor
+import app.gyrolet.mpvrx.utils.enableEdgeToEdgeCompat
 import app.gyrolet.mpvrx.utils.device.VulkanCapabilities
 import app.gyrolet.mpvrx.utils.device.appUiScaleOverrideConfiguration
 import app.gyrolet.mpvrx.utils.history.RecentlyPlayedOps
@@ -1101,6 +1100,12 @@ class PlayerActivity :
         override fun handleOnBackPressed() {
           // Already shrinking into the mini player; a second Back must not restart the hand-off.
           if (sheetCollapse != SheetCollapse.NONE) return
+          Log.d(
+            TAG,
+            "Back pressed: ready=$isReady sheet=${viewModel.sheetShown.value} " +
+              "panel=${viewModel.panelShown.value} locked=${viewModel.areControlsLocked.value} " +
+              "confirmExit=${gesturePreferences.confirmBackToExit.get()}",
+          )
           val sheetDrag = predictivePlayerSheetDrag
           predictivePlayerSheetDrag = null
           resetPredictiveBackProgress(animate = false)
@@ -3009,15 +3014,7 @@ class PlayerActivity :
     isDarkBars: Boolean,
     isAudio: Boolean,
   ) {
-    val barStyle =
-      SystemBarStyle.auto(
-        lightScrim = android.graphics.Color.TRANSPARENT,
-        darkScrim = android.graphics.Color.TRANSPARENT,
-      ) { isDarkBars }
-    enableEdgeToEdge(
-      statusBarStyle = barStyle,
-      navigationBarStyle = barStyle,
-    )
+    enableEdgeToEdgeCompat(isDarkBars)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       window.isNavigationBarContrastEnforced = isAudio
     }
@@ -3041,12 +3038,11 @@ class PlayerActivity :
         applyLegacySystemBars(showStatus, showNavigation, isAudio, lightBars)
       } else {
         windowInsetsController.apply {
-          systemBarsBehavior =
-            if (isAudio) {
-              WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
-            } else {
-              WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            }
+          // BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE makes the first edge swipe only reveal the
+          // bars, eating the Back gesture with it (#873: two back swipes to leave the player).
+          // BEHAVIOR_DEFAULT lets system gestures through regardless of bar visibility, and
+          // handleSystemBarsVisibility still re-hides revealed bars after a short delay.
+          systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
 
           if (showStatus) {
             show(WindowInsetsCompat.Type.statusBars())
@@ -3087,7 +3083,8 @@ class PlayerActivity :
     var requestedFlags = layoutFlags
     if (!showStatus) requestedFlags = requestedFlags or View.SYSTEM_UI_FLAG_FULLSCREEN
     if (!showNavigation) requestedFlags = requestedFlags or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-    if (!isAudio) requestedFlags = requestedFlags or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+    // Non-sticky immersive, like BEHAVIOR_DEFAULT above: sticky would eat the first Back swipe.
+    if (!isAudio) requestedFlags = requestedFlags or View.SYSTEM_UI_FLAG_IMMERSIVE
     if (lightBars) {
       requestedFlags =
         requestedFlags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
@@ -5162,13 +5159,11 @@ class PlayerActivity :
     if (isAdvancingAtEof) return
     // Enabling background playback while watching does not transfer EOF ownership to the service.
     if (!MediaPlaybackService.activityForeground) return
-    // A dropped network stream can drain the demuxer and flip eof-reached mid-file. Only a
-    // position at (or within a couple of seconds of) the known duration is a real end.
     // The ViewModel copy of time-pos lags a seek that lands straight on EOF; eof-reached will not
     // fire again, so also read the session value mpv's event thread has already published.
     val durationSecs = viewModel.duration ?: 0
     val positionSecs = maxOf(viewModel.pos ?: 0, PlaybackSession.propInt["time-pos"].value ?: 0)
-    if (durationSecs > 0 && positionSecs < durationSecs - 2) return
+    if (!PlaybackSession.isAtFileEnd(durationSecs.toDouble(), positionSecs.toDouble())) return
     if (fileName.isNotBlank()) saveVideoPlaybackState(fileName, immediate = true)
 
     if (PlaybackSession.handleSleepTimerEndOfSong(PlaybackSession.state.value.generation)) return
@@ -5681,6 +5676,9 @@ class PlayerActivity :
         audioAlreadyDecided =
           restored.audioDecidedByRestore ||
             ManualAudioSelectionTracker.hasMarkForGeneration(loadedMediaIdentifier, loadGeneration),
+        subtitlesAlreadyDecided =
+          restored.subtitlesDecidedByRestore ||
+            ManualSubtitleSelectionTracker.hasMarkForGeneration(loadedMediaIdentifier, loadGeneration),
       )
     }
 
@@ -6005,6 +6003,7 @@ class PlayerActivity :
     if (saveIdentifier.isBlank()) return null
 
     return PlaybackSession.readLoadedPlaybackState(saveIdentifier) { position, duration, item ->
+      val sessionManualSubtitles = captureSessionManualSubtitleSelection(saveIdentifier)
       PlaybackStateSnapshot(
         mediaIdentifier = saveIdentifier,
         mediaTitle = mediaTitle,
@@ -6029,6 +6028,8 @@ class PlayerActivity :
         audioDelayMs = ((PlaybackSession.getPropertyDouble("audio-delay") ?: 0.0) * MILLISECONDS_TO_SECONDS).toInt(),
         externalSubtitles = viewModel.externalSubtitles.joinToString("|"),
         sessionManualAudioId = captureSessionManualAudioId(saveIdentifier),
+        sessionManualSid = sessionManualSubtitles?.first,
+        sessionManualSecondarySid = sessionManualSubtitles?.second,
         externalAudio = viewModel.externalAudioTracks.joinToString("|"),
       )
     }
@@ -6047,6 +6048,21 @@ class PlayerActivity :
     if (MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.AUDIO_TRACK_SELECTION)) return null
     val marked = ManualAudioSelectionTracker.markedTrackId(identifier) ?: return null
     return marked.takeIf { it == getTrackSelectionId("aid") }
+  }
+
+  /**
+   * The manual subtitle decision to persist with this save, or null when this session holds
+   * none. Subtitle counterpart of [captureSessionManualAudioId]: a decision exists only when
+   * the user picked tracks by hand for this file and the pair current now is still that pick
+   * (0 = off slot). While mpv.conf owns subtitle selection the app records no picks either.
+   */
+  private fun captureSessionManualSubtitleSelection(identifier: String): Pair<Int, Int>? {
+    if (MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.SUBTITLE_TRACK_SELECTION)) return null
+    val marked = ManualSubtitleSelectionTracker.markedPair(identifier) ?: return null
+    val current =
+      getTrackSelectionId("sid").coerceAtLeast(0) to
+        getTrackSelectionId("secondary-sid").coerceAtLeast(0)
+    return marked.takeIf { it == current }
   }
 
   private fun readMpvIntSeconds(
@@ -6095,6 +6111,15 @@ class PlayerActivity :
     // a saved manual selection applied, or a yt-dlp pick resolved after its reload — so
     // TrackSelector's automatic correction must not run for this load.
     val audioDecidedByRestore: Boolean = false,
+    // True when a saved manual subtitle selection decided this load during the restore, so
+    // TrackSelector's automatic preferred-language pick must not run for this load.
+    val subtitlesDecidedByRestore: Boolean = false,
+  )
+
+  /** Which selections [applyPlaybackState] already decided, so no automatic step re-decides them. */
+  private data class PlaybackStateRestoreResult(
+    val audioDecided: Boolean = false,
+    val subtitlesDecided: Boolean = false,
   )
 
   private suspend fun loadVideoPlaybackState(
@@ -6141,8 +6166,8 @@ class PlayerActivity :
       var audioDecided =
         ManualAudioSelectionTracker.resolveReloadPending(identifier, getTrackSelectionId("aid"))
 
-      val manualAudioApplied = applyPlaybackState(state, loadGeneration = loadGeneration)
-      audioDecided = audioDecided || manualAudioApplied
+      val restoreResult = applyPlaybackState(state, loadGeneration = loadGeneration)
+      audioDecided = audioDecided || restoreResult.audioDecided
 
       if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return@runCatching LoadedPlaybackState()
 
@@ -6156,6 +6181,7 @@ class PlayerActivity :
         hasSavedTracks = state != null,
         subtitlesOff = state != null && state.sid <= 0,
         audioDecidedByRestore = audioDecided,
+        subtitlesDecidedByRestore = restoreResult.subtitlesDecided,
       )
     }.onFailure { e ->
       Log.e(TAG, "Error loading playback state", e)
@@ -6172,8 +6198,8 @@ class PlayerActivity :
   private suspend fun applyPlaybackState(
     state: PlaybackStateEntity?,
     loadGeneration: Long,
-  ): Boolean {
-    if (state == null) return false
+  ): PlaybackStateRestoreResult {
+    if (state == null) return PlaybackStateRestoreResult()
 
     val subDelay = state.subDelay / DELAY_DIVISOR
     val audioDelay = state.audioDelay / DELAY_DIVISOR
@@ -6184,11 +6210,11 @@ class PlayerActivity :
       Log.d(TAG, "Restoring ${externalSubUris.size} external subtitle(s)")
 
       for (subUri in externalSubUris) {
-        if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return false
+        if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return PlaybackStateRestoreResult()
         viewModel.addSubtitleSuspend(Uri.parse(subUri), select = false, silent = true)
       }
     }
-    if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return false
+    if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return PlaybackStateRestoreResult()
 
     // Restore external audio tracks next, before the saved selection: a saved manual
     // pick can point at one of these tracks, and it only exists again once re-added.
@@ -6198,11 +6224,11 @@ class PlayerActivity :
       Log.d(TAG, "Restoring ${externalAudioUris.size} external audio track(s)")
 
       for (audioUri in externalAudioUris) {
-        if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return false
+        if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return PlaybackStateRestoreResult()
         viewModel.addAudioSuspend(Uri.parse(audioUri), silent = true, forRestore = true)
       }
     }
-    if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return false
+    if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return PlaybackStateRestoreResult()
 
     if (!MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.SUBTITLE_TRACK_SELECTION)) {
       val restoredSid = state.sid.takeIf { it > 0 }?.toString() ?: "no"
@@ -6219,6 +6245,15 @@ class PlayerActivity :
       primaryPosition = subtitlesPreferences.subPos.get(),
       forceAssOverride = subtitlesPreferences.overrideAssSubs.get(),
     )
+
+    // A saved manual subtitle selection is validated and applied here too, right after the
+    // legacy sid restore above (and after the external subtitles were re-added, so a pick
+    // pointing at one of them exists again). When it applied, the load reports subtitles as
+    // decided, so TrackSelector's automatic preferred-language pick cannot override the
+    // track the user chose by hand for this file. A manual record that is not usable for
+    // this load leaves the record stored and lets the automatic rules decide this open.
+    val manualSubtitlesApplied = trackSelector.applySavedSubtitleSelection(state, loadGeneration)
+    if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return PlaybackStateRestoreResult()
 
     // The saved manual audio selection is applied here, inside the restore — ahead of the
     // saved position taking effect and ahead of TrackSelector's automatic correction —
@@ -6241,7 +6276,10 @@ class PlayerActivity :
     // Restore video zoom from saved state
     viewModel.setVideoZoom(state.videoZoom)
 
-    return manualAudioApplied
+    return PlaybackStateRestoreResult(
+      audioDecided = manualAudioApplied,
+      subtitlesDecided = manualSubtitlesApplied,
+    )
   }
 
   private suspend fun restorePlaybackPosition(
@@ -6521,11 +6559,11 @@ class PlayerActivity :
     // Transport intents control the existing session and must not replace its media/source intent.
     when (intent.action) {
       MediaPlaybackService.ACTION_NOTIFICATION_PREVIOUS -> {
-        playPreviousQueueItem()
+        viewModel.handleMediaPrevious(useQueue = true)
         return
       }
       MediaPlaybackService.ACTION_NOTIFICATION_NEXT -> {
-        playNextQueueItem()
+        viewModel.handleMediaNext(useQueue = true)
         return
       }
       MediaPlaybackService.ACTION_OPEN_PLAYER -> {
@@ -7869,7 +7907,12 @@ class PlayerActivity :
         }
         TvPlayerRemoteAction.TOGGLE_PLAYBACK -> {
           consumedTvRemoteKeys += keyCode
-          if ((event?.repeatCount ?: 0) == 0) viewModel.pauseUnpause()
+          if ((event?.repeatCount ?: 0) == 0) {
+            when (keyCode) {
+              KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK -> viewModel.handleMediaPlayPause()
+              else -> viewModel.pauseUnpause()
+            }
+          }
           viewModel.showControls()
           return true
         }
@@ -7891,10 +7934,10 @@ class PlayerActivity :
           consumedTvRemoteKeys += keyCode
           if ((event?.repeatCount ?: 0) == 0) {
             when (keyCode) {
-              KeyEvent.KEYCODE_MEDIA_PLAY -> viewModel.unpause()
-              KeyEvent.KEYCODE_MEDIA_PAUSE -> viewModel.pause()
-              KeyEvent.KEYCODE_MEDIA_PREVIOUS -> viewModel.playPrevious()
-              KeyEvent.KEYCODE_MEDIA_NEXT -> viewModel.playNext()
+              KeyEvent.KEYCODE_MEDIA_PLAY -> viewModel.handleMediaPlayPause(shouldPlay = true)
+              KeyEvent.KEYCODE_MEDIA_PAUSE -> viewModel.handleMediaPlayPause(shouldPlay = false)
+              KeyEvent.KEYCODE_MEDIA_PREVIOUS -> viewModel.handleMediaPrevious(useQueue = true)
+              KeyEvent.KEYCODE_MEDIA_NEXT -> viewModel.handleMediaNext(useQueue = true)
             }
           }
           return true
@@ -8036,12 +8079,12 @@ class PlayerActivity :
       }
 
       KeyEvent.KEYCODE_MEDIA_PLAY -> {
-        viewModel.unpause()
+        viewModel.handleMediaPlayPause(shouldPlay = true)
         return true
       }
 
       KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-        viewModel.pause()
+        viewModel.handleMediaPlayPause(shouldPlay = false)
         return true
       }
 
@@ -8368,6 +8411,87 @@ class PlayerActivity :
 
     if (!PlaybackSession.moveQueueItem(from, to)) publishPlaylistToSession()
     viewModel.refreshPlaylistItems()
+  }
+
+  /**
+   * Removes the playlist item at [index] from the local playlist, the playback queue and, when it
+   * belongs to a saved playlist, from the database.
+   */
+  override fun removeQueueItem(index: Int) {
+    if (index !in playlist.indices) return
+    if (isM3uPlaylist) return
+    if (PlaybackSession.queue.value.currentItem
+        ?.audiobook != null
+    ) {
+      return
+    }
+
+    val removedCurrent = index == playlistIndex
+    val previousSize = playlist.size
+
+    val mutablePlaylist = playlist.toMutableList()
+    mutablePlaylist.removeAt(index)
+    playlist = mutablePlaylist
+
+    // Keep every index-aligned metadata list on the same row as its URI.
+    if (networkPlaylistPaths.size == previousSize) {
+      networkPlaylistPaths = networkPlaylistPaths.toMutableList().apply { removeAt(index) }
+    }
+    if (networkPlaylistTitles.size == previousSize) {
+      networkPlaylistTitles = networkPlaylistTitles.toMutableList().apply { removeAt(index) }
+    }
+    if (networkPlaylistHeaders.size == previousSize) {
+      networkPlaylistHeaders = networkPlaylistHeaders.toMutableList().apply { removeAt(index) }
+    }
+    if (networkPlaylistArtworkUrls.size == previousSize) {
+      networkPlaylistArtworkUrls = networkPlaylistArtworkUrls.toMutableList().apply { removeAt(index) }
+    }
+
+    if (playlistItems.isNotEmpty() && index in playlistItems.indices) {
+      val mutableItems = playlistItems.toMutableList()
+      val removedItem = mutableItems.removeAt(index)
+      playlistItems = mutableItems
+
+      playlistEntity?.let { entity ->
+        if (!isM3uPlaylist) {
+          lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+              playlistRepository.removeItemsFromPlaylist(listOf(removedItem))
+              // Reorder from the rows that actually survived, so a concurrent removal cannot
+              // leave a deleted item in the order being written back.
+              val remainingOrder = playlistRepository.getPlaylistItems(entity.id).map { it.id }
+              playlistRepository.reorderPlaylistItems(entity.id, remainingOrder)
+            }.onFailure { e ->
+              Log.e(TAG, "Error removing playlist item", e)
+            }
+          }
+        }
+      }
+    }
+
+    playlistIndex =
+      when {
+        playlist.isEmpty() -> 0
+        removedCurrent -> index.coerceAtMost(playlist.lastIndex)
+        index < playlistIndex -> playlistIndex - 1
+        else -> playlistIndex
+      }
+
+    val queueUpdated = PlaybackSession.removeQueueItem(index)
+    if (!queueUpdated) publishPlaylistToSession()
+    when {
+      playlist.isEmpty() -> closePlayerAfterQueueEmptied()
+      // The queue now points at the next item, but nothing has loaded it yet.
+      removedCurrent -> loadPlaylistItemInternal(playlistIndex, saveCurrentPlaybackState = false)
+    }
+    viewModel.refreshPlaylistItems()
+  }
+
+  private fun closePlayerAfterQueueEmptied() {
+    // finish() mutes at once and the normal teardown stops the now-empty core; there is nothing
+    // left to keep playing.
+    isUserFinishing = true
+    if (isInPictureInPictureMode) finishAndRemoveTask() else finish()
   }
 
   /**

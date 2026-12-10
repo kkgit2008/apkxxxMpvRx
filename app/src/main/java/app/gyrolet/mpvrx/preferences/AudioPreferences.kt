@@ -24,8 +24,14 @@ class AudioPreferences(
   val audioChannels = preferenceStore.getEnum("audio_channels", AudioChannels.AutoSafe)
   val volumeBoostCap = preferenceStore.getInt("audio_volume_boost_cap", 30)
   val ignoreAudioFocus = preferenceStore.getBoolean("ignore_audio_focus", false)
+  /** Music and audiobooks keep playing when mpvRx is removed from Recents; video always ends. */
+  val keepAudioOnTaskRemoved = preferenceStore.getBoolean("audio_keep_on_task_removed", true)
   val volumeNormalization = preferenceStore.getBoolean("audio_volume_normalization", false)
   val spatialAudio = preferenceStore.getBoolean("audio_spatial_audio", false)
+  val skipSilence = preferenceStore.getBoolean("audio_skip_silence", false)
+
+  /** mpvlib's --audio-crossfade between songs that play one after another; 0 is off. */
+  val crossfadeSeconds = preferenceStore.getInt("audio_crossfade_seconds", 0)
   val drcEnabled = preferenceStore.getBoolean("audio_drc_enabled", false)
   val audioOutput = preferenceStore.getEnum("audio_output", AudioOutput.Auto)
   val audioPassthrough = preferenceStore.getEnum("audio_passthrough", AudioPassthrough.Off)
@@ -113,6 +119,10 @@ class AudioPreferences(
       preferenceStore.getBoolean("audio_player_background_playback"),
       preferenceStore.getBoolean("play_audio_after_screen_lock"),
     ).filter { it.isSet() }.forEach { it.delete() }
+  }
+
+  companion object {
+    const val MAX_CROSSFADE_SECONDS = 12
   }
 }
 
