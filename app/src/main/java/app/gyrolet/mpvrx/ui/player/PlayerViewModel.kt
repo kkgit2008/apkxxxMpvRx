@@ -92,6 +92,7 @@ import app.gyrolet.mpvrx.utils.media.HttpUtils
 import app.gyrolet.mpvrx.utils.media.MediaInfoParser
 import app.gyrolet.mpvrx.utils.media.ParsedMediaInfo
 import app.gyrolet.mpvrx.utils.media.SubtitleHashUtils
+import app.gyrolet.mpvrx.utils.media.SubtitleNormalizer
 import app.gyrolet.mpvrx.utils.media.fileExtension
 import app.gyrolet.mpvrx.utils.media.resolveSubtitleLookupDirectories
 import app.gyrolet.mpvrx.utils.storage.FileTypeUtils
@@ -4497,8 +4498,31 @@ class PlayerViewModel(
           return@withLock
         }
 
-        withContext(Dispatchers.Main) {
-          PlaybackSession.command("sub-add", mpvPath, mode, fileName)
+        var added =
+          withContext(Dispatchers.Main) {
+            PlaybackSession.addSubtitleTrack(mpvPath, mode, fileName)
+          }
+        if (!added) {
+          // FFmpeg's prober rejects some SRT files (for example a first cue without an index),
+          // so mpv cannot open them. Retry once from a repaired copy instead of failing silently.
+          val normalized = SubtitleNormalizer.normalizeToCache(appContext, uri)
+          if (normalized != null) {
+            app.gyrolet.mpvrx.utils.logging.Log.d(
+              TAG,
+              "sub-add rejected $fileName, retrying with normalized copy",
+            )
+            mpvPathToUriMap[normalized.absolutePath] = uri.toString()
+            added =
+              withContext(Dispatchers.Main) {
+                PlaybackSession.addSubtitleTrack(normalized.absolutePath, mode, fileName)
+              }
+          }
+        }
+        if (!added) {
+          if (!silent) {
+            withContext(Dispatchers.Main) { showToast("Failed to load subtitle") }
+          }
+          return@withLock
         }
 
         // Track external subtitle URI for persistence
@@ -6120,11 +6144,7 @@ class PlayerViewModel(
     queueScrubSeek(target, isFinal = false)
   }
 
-  /**
-   * With precise seeking off (hr-seek=no) an absolute seek to the end lands on the last keyframe,
-   * so the final GOP — often 5-10 s — plays out before end-of-file. A scrub released at the end
-   * seeks exactly instead, like [seekBy], so the file ends at once.
-   */
+  /** A scrub released at the end seeks to 100%, so playback ends at once. */
   private fun reachesMediaEnd(target: Double): Boolean {
     if (!target.isFinite() || isLiveMedia.value) return false
     val loop = _abLoopState.value
@@ -6162,8 +6182,7 @@ class PlayerViewModel(
   }
 
   /**
-   * Ends a swipe (null cancels it). Its live seeks already followed the finger, so mpv seeks again
-   * only if the last step never reached it, or exactly when it was released at the end.
+   * Ends a swipe (null cancels it). Seek exactly to the final target, even between live steps.
    * The thumb stays on the target until mpv lands there.
    */
   fun finishGestureSeek(position: Float?) {
@@ -6231,34 +6250,12 @@ class PlayerViewModel(
 
   private fun launchScrubSeekWorker(): Job =
     viewModelScope.launch(Dispatchers.IO.limitedParallelism(1)) {
-      // The target this scrub last sent to mpv. A new scrub, file or outside seek starts afresh.
-      var lastSent = Double.NaN
-      var sentEpoch = -1L
-      var sentGeneration = -1L
       for (seek in scrubSeeks) {
         try {
-          if (seek.epoch != sentEpoch || seek.generation != sentGeneration) {
-            lastSent = Double.NaN
-            sentEpoch = seek.epoch
-            sentGeneration = seek.generation
-          }
           if (seek.serial != scrubSerial.get()) {
-            // A newer request replaced this one; a replaced final request still ends its scrub.
-            if (seek.isFinal) lastSent = Double.NaN
             continue
           }
-          // Releasing within one step of the last live seek would only replay its decode and freeze the picture.
-          // A release at the end always seeks: the live step landed on a keyframe before it.
-          val needsSeek =
-            seek.target.isFinite() &&
-              (
-                seek.toEnd ||
-                  !seek.isFinal ||
-                  lastSent.isNaN() ||
-                  abs(
-                    seek.target - lastSent,
-                  ) >= SCRUB_SEEK_STEP_SECONDS
-              )
+          val needsSeek = seek.target.isFinite()
           // Unlike setting time-pos, `seek` lets mpv show a frame from each spot before taking the next one.
           // A seek from another path voids this one; that check runs under the native lock, so this
           // seek can never land after it. A newer scrub target merely follows this one.
@@ -6278,12 +6275,10 @@ class PlayerViewModel(
                   { seek.epoch == scrubEpoch.get() },
                   "seek",
                   seek.target.toString(),
-                  "absolute",
+                  "absolute+exact",
                 )
               }
-          if (sent) lastSent = seek.target
           if (seek.isFinal) {
-            lastSent = Double.NaN
             if (sent || !needsSeek) awaitScrubSeekSettled(seek.serial)
             releaseScrubHold(seek.serial)
           }
@@ -6460,11 +6455,13 @@ class PlayerViewModel(
     changeVolumeTo(currentSystemVolume + change, showUi)
   }
 
-  fun changeVolumePercentTo(volumePercent: Int) {
+  fun changeVolumePercentTo(
+    volumePercent: Int,
+    showUi: Boolean = audioLayoutShown() ?: isAudioOnly.value,
+  ) {
     val newPercent = volumePercent.coerceIn(0, 100)
     val newVolume = percentToSystemVolume(newPercent)
-    // The music player has no volume slider of its own; the video player shows one.
-    val flags = if (audioLayoutShown() ?: isAudioOnly.value) AudioManager.FLAG_SHOW_UI else 0
+    val flags = if (showUi) AudioManager.FLAG_SHOW_UI else 0
     (
       appContext.getSystemService(
         Context.AUDIO_SERVICE,
@@ -8090,12 +8087,22 @@ class PlayerViewModel(
       playerUpdate.value = PlayerUpdates.ShowText(appContext.getString(R.string.ui_hdr_cannot_be_enabled))
       return
     }
+    // Apply before persisting: if applying the mode fails (or the process dies inside the native
+    // video-output reconfiguration it triggers), the stored preference must not keep asking for a
+    // mode that already crashed once, or every later playback of HDR content crashes the same
+    // way at startup (#1134).
+    val previousMode = _hdrScreenMode.value
+    val applied = applyHdrScreenOutput(mode)
+    if (!applied && mode != HdrScreenMode.OFF) {
+      updateHdrScreenOutputState(previousMode)
+      playerUpdate.value = PlayerUpdates.ShowText(appContext.getString(R.string.ui_hdr_cannot_be_enabled))
+      return
+    }
     decoderPreferences.hdrScreenMode.set(mode)
     decoderPreferences.hdrScreenOutput.set(mode != HdrScreenMode.OFF)
     if (mode != HdrScreenMode.OFF) {
       decoderPreferences.lastHdrMode.set(mode)
     }
-    applyHdrScreenOutput(mode)
     restartAmbientIfActive()
     playerUpdate.value =
       PlayerUpdates.ShowText(
@@ -8125,21 +8132,21 @@ class PlayerViewModel(
     _isHdrScreenOutputEnabled.value = mode != HdrScreenMode.OFF
   }
 
-  private fun applyHdrScreenOutput(mode: HdrScreenMode) {
-    PlaybackSession.withVideoOutput(Unit) { videoOutput ->
+  private fun applyHdrScreenOutput(mode: HdrScreenMode): Boolean =
+    PlaybackSession.withVideoOutput(false) { videoOutput ->
       val resolvedMode = resolveHdrScreenMode(mode, videoOutput)
       updateHdrScreenOutputState(resolvedMode)
-      if (MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.HDR_OUTPUT)) return@withVideoOutput
+      if (MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.HDR_OUTPUT)) return@withVideoOutput false
       runCatching {
         val boostSdr = decoderPreferences.boostSdrToHdr.get()
         // Init-time options are already applied by MPVView. Runtime transitions only need properties.
         applyHdrScreenOutputProperties(resolvedMode, hdrToysDisplayPeakNits(appContext), boostSdr)
         applyHdrToysMode(resolvedMode)
+        true
       }.onFailure { e ->
         Log.e(TAG, "Error applying HDR screen output: mode=$resolvedMode", e)
-      }
+      }.getOrDefault(false)
     }
-  }
 
   /** Re-applies the current HDR mode to a newly loaded video. */
   fun refreshHdrScreenOutputForCurrentVideo() {
@@ -8147,7 +8154,13 @@ class PlayerViewModel(
   }
 
   fun selectAnime4KMode(mode: Anime4KManager.Mode) {
-    if (MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.ANIME4K)) return
+    if (MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.ANIME4K)) {
+      // Shader ownership sits with mpv.conf: the app must not fight it, but say so instead of
+      // silently ignoring the selection while the UI chip suggests otherwise.
+      playerUpdate.value =
+        PlayerUpdates.ShowText(appContext.getString(R.string.mpv_config_owned_message))
+      return
+    }
     if (mode != Anime4KManager.Mode.OFF && MediaCodecEmbed.blocks(appContext, R.string.pref_anime4k_title)) return
     // ArtCNN only hooks the LUMA plane, which HW+ frames don't have.
     if (mode == Anime4KManager.Mode.ARTCNN &&
@@ -8167,11 +8180,13 @@ class PlayerViewModel(
               selectRuntimeStableAnime4K(
                 mode = mode,
                 quality = decoderPreferences.anime4kQuality.get(),
-                context = appContext,
                 enableIn4k = decoderPreferences.anime4kIn4k.get(),
               )
             if (selection.mode == Anime4KManager.Mode.OFF) {
               clearAnime4KShaders()
+              selection.reason?.let { reason ->
+                playerUpdate.value = PlayerUpdates.ShowText(reason)
+              }
               true
             } else {
               anime4kManager.setPostFilters(
@@ -8191,6 +8206,12 @@ class PlayerViewModel(
 
         if (shouldRefreshShaderStack) {
           restartHdrScreenOutputAndAmbientIfActive()
+        } else {
+          // The chain could not be built (shader files unavailable): the preference was
+          // already written, so tell the user instead of leaving a mode selected that
+          // nothing in mpv actually applied.
+          playerUpdate.value =
+            PlayerUpdates.ShowText(appContext.getString(R.string.player_anime4k_unavailable))
         }
       }.onFailure { error ->
         Log.e(TAG, "Failed to apply Anime4K mode ${mode.name}", error)
