@@ -103,7 +103,6 @@ jobs:
             gradle: Standard
             dir: standard
             abis: arm64-v8a
-            # abis: universal arm64-v8a armeabi-v7a x86 x86_64
             asset: ''
             package: apk
 
@@ -224,7 +223,8 @@ jobs:
         run: |
           set -euo pipefail
           : > checksums.txt
-          variants=(universal arm64-v8a armeabi-v7a x86 x86_64 fongmi no-vulkan playstore)
+          variants=(arm64-v8a)
+          #variants=(universal arm64-v8a armeabi-v7a x86 x86_64 fongmi no-vulkan playstore)
           for variant in "${variants[@]}"; do
             asset="release-assets/mpvRx-${variant}-${VERSION_TAG}.apk"
             if [[ ! -f "$asset" ]]; then
