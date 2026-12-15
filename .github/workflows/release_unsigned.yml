@@ -102,37 +102,11 @@ jobs:
             name: Standard
             gradle: Standard
             dir: standard
-            abis: universal arm64-v8a armeabi-v7a x86 x86_64
+            abis: arm64-v8a
+            # abis: universal arm64-v8a armeabi-v7a x86 x86_64
             asset: ''
             package: apk
-          - id: fongmi
-            name: FongMi
-            gradle: Fongmi
-            dir: fongmi
-            abis: universal
-            asset: fongmi
-            package: apk
-          - id: no_vulkan
-            name: No Vulkan
-            gradle: NoVulkan
-            dir: noVulkan
-            abis: universal
-            asset: no-vulkan
-            package: apk
-          - id: playstore
-            name: Play Store
-            gradle: Playstore
-            dir: playstore
-            abis: universal
-            asset: playstore
-            package: apk
-          - id: playstore_bundle
-            name: Play Store
-            gradle: Playstore
-            dir: playstore
-            abis: ''
-            asset: playstore
-            package: aab
+
     env:
       VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
       GRADLE_FLAVOR: ${{ matrix.distribution.gradle }}
