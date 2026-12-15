@@ -2,6 +2,8 @@
 
 These notes are written in plain English and focus on what changed for real use.
 
+## 3.4.1 test - not a real release
+
 ## 3.4.0 — Pulse
 
 **Release date:** December 13, 2026 · [Compare every change since 3.3.0 →](https://github.com/Riteshp2001/mpvRx/compare/v3.3.0...v3.4.0)
