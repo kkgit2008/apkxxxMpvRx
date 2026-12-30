@@ -3,6 +3,9 @@
 name: CI/CD Build-禁用
 
 on:
+  push:
+    branches:
+      - null
   #workflow_dispatch:
     #inputs:
       #rollback_sha:
