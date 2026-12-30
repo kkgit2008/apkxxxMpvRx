@@ -5,7 +5,7 @@ name: CI/CD Build-禁用
 on:
   push:
     branches:
-      - null
+      - noBranchesHere
   #workflow_dispatch:
     #inputs:
       #rollback_sha:
