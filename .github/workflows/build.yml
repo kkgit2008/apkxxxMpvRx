@@ -1,11 +1,13 @@
-name: CI/CD Build
+#已禁用。推荐使用 ci_prerelease.yml
+
+name: CI/CD Build-禁用
 
 on:
-  workflow_dispatch:
-    inputs:
-      rollback_sha:
-        description: Optional full SHA of an older master commit to rebuild as a CI rollback
-        type: string
+  #workflow_dispatch:
+    #inputs:
+      #rollback_sha:
+        #description: Optional full SHA of an older master commit to rebuild as a CI rollback
+        #type: string
 
 permissions:
   contents: read
