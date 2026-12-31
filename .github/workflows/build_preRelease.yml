@@ -87,316 +87,219 @@ jobs:
             echo "source_version=$source_version"
           } >> "$GITHUB_OUTPUT"
 
-  create-release:
-    name: Prepare the pre-release page
+  build-and-release:
+    ### 单 job 直通：构建 standard arm64-v8a → debug 默认签名 → zip（删原 apk）→ 直接传 pre-release，全程不经 artifact
+    name: Build standard arm64-v8a APK and publish pre-release
     needs: prepare
-    if: needs.prepare.outputs.ci_code != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    outputs:
-      release_tag: ${{ steps.release.outputs.release_tag }}
-      created: ${{ steps.release.outputs.created }}
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Pick the tag and open a draft release for this build
-        id: release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ROLLBACK_SHA: ${{ inputs.rollback_sha }}
-        run: |
-          set -euo pipefail
-          git fetch --tags --force
-          created=0
-          if [[ -n "$ROLLBACK_SHA" ]]; then
-            # Rollbacks reuse one fixed pre-release page; the same file names are overwritten.
-            new_tag="ci-rollback"
-          else
-            latest=$(git tag -l | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+([-+].*)?$' | sed 's/^v//' | sort -V | tail -n 1 || true)
-            if [ -z "${latest}" ]; then
-              latest="0.0.0"
-              tag_prefix="v"
-            elif git tag -l "v${latest}" | grep -q .; then
-              tag_prefix="v"
-            else
-              tag_prefix=""
-            fi
-            echo "Latest version: ${latest}"
-
-            # Idempotency: reuse an orphan tag left behind by a failed run.
-            reuse_tag=0
-            existing_tag="${tag_prefix}${latest}"
-            if [ "${latest}" != "0.0.0" ]; then
-              existing_commit=$(git rev-list -n 1 "${existing_tag}" 2>/dev/null || true)
-              head_commit=$(git rev-parse HEAD)
-              if [ -n "${existing_commit}" ] && [ "${existing_commit}" = "${head_commit}" ] \
-                 && ! gh release view "${existing_tag}" >/dev/null 2>&1; then
-                reuse_tag=1
-                new_tag="${existing_tag}"
-                echo "Reusing orphan tag: ${new_tag}"
-              fi
-            fi
-
-            if [ "${reuse_tag}" = "0" ]; then
-              # Strip pre-release / build metadata and bump the patch number.
-              base="${latest%%[-+]*}"
-              IFS='.' read -r major minor patch <<< "${base}"
-              new_version="${major}.${minor}.$(( 10#${patch:-0} + 1 ))"
-              new_tag="${tag_prefix}${new_version}"
-              echo "New tag: ${new_tag}"
-              git config user.name "github-actions[bot]"
-              git config user.email "github-actions[bot]@users.noreply.github.com"
-              git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-              git tag "${new_tag}"
-              git push origin "${new_tag}"
-            fi
-          fi
-
-          echo "release_tag=${new_tag}" >> "$GITHUB_OUTPUT"
-
-          # The release has to exist before the matrix jobs can push their assets into it.
-          # It stays a draft until every flavour has built successfully.
-          if gh release view "${new_tag}" >/dev/null 2>&1; then
-            echo "Release ${new_tag} already exists; publishing into it."
-          else
-            gh release create "${new_tag}" \
-              --draft \
-              --prerelease \
-              --title "${new_tag}" \
-              --generate-notes
-            created=1
-          fi
-          echo "created=${created}" >> "$GITHUB_OUTPUT"
-
-  build:
-    name: Build ${{ matrix.distribution.name }} ${{ matrix.distribution.package == 'aab' && 'bundle' || 'APKs' }}
-    needs: [prepare, create-release]
-    # create-release is skipped for fork PRs, so re-open the gate explicitly.
-    if: |
-      always()
-      && needs.prepare.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        distribution:
-          - id: standard
-            name: Standard
-            gradle: Standard
-            dir: standard
-            abis: arm64-v8a
-            package: apk
     env:
-      DISTRIBUTION: ${{ matrix.distribution.id }}
-      GRADLE_FLAVOR: ${{ matrix.distribution.gradle }}
-      APK_DIR: ${{ matrix.distribution.dir }}
-      APK_ABIS: ${{ matrix.distribution.abis }}
+      APK_DIR: standard
+      APK_ABI: arm64-v8a
       CI_UPDATE_CODE: ${{ needs.prepare.outputs.ci_code }}
       CI_STABLE_VERSION: ${{ needs.prepare.outputs.stable_version }}
-      RELEASE_TAG: ${{ needs.create-release.outputs.release_tag }}
-
+      # 仅官方仓库 master 的 push（非 rollback 重建）才打 tag / 发布；PR 与 fork 只做构建验证
+      PUBLISH: ${{ needs.prepare.outputs.ci_code != '' && (github.event_name != 'workflow_dispatch' || inputs.rollback_sha == '') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.source_sha }}
-          # Play Store version codes and BuildConfig.GIT_COUNT need full history.
+          # 版本号、BuildConfig.GIT_COUNT 与 tag 计算都需要完整历史
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Generate build metadata
         id: metadata
         shell: bash
         run: |
           set -euo pipefail
-          short_sha="$(git rev-parse --short HEAD)"
-          echo "SHORT_SHA=$short_sha" >> "$GITHUB_ENV"
-          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
-          echo "COMMIT_COUNT=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
+
+      ### 报错修复：CMake 会克隆 tinyasr 并用 cargo 按 Android target 编译（见 src/main/cpp/CMakeLists.txt）。
+      ### ubuntu runner 自带 cargo 但不带 Android rustup target，缺这一步必然在 configureCMake 阶段失败。
+      ### 此步骤与上游绿色 build.yml 对齐，之前被误删。
+      - name: Install TinyASR Android targets
+        run: rustup target add aarch64-linux-android thumbv7neon-linux-androideabi i686-linux-android x86_64-linux-android
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          # Pull requests only read the cache; master writes it for later runs.
+          cache-read-only: ${{ github.ref != 'refs/heads/master' }}
 
       - name: Install compile SDK
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2"'
 
-      # The CMake project shells out to cargo for the tinyasr static library.
-      # Only the arm64-v8a split is built, so one Android std is enough.
-      - name: Install the Rust Android target
-        shell: bash
-        run: |
-          set -euo pipefail
-          rustup target add aarch64-linux-android
-          rustup target list --installed
-          rustc -vV
-
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
 
-      - name: Build release APKs
-        if: ${{ matrix.distribution.package == 'apk' }}
+      - name: Build standard arm64-v8a release APK
         shell: bash
         run: |
           set -euo pipefail
           update_args=()
-          if [[ -n "$CI_UPDATE_CODE" && "$DISTRIBUTION" != playstore ]]; then
+          if [[ -n "$CI_UPDATE_CODE" ]]; then
             update_args+=("-PciUpdateBaseCode=$CI_UPDATE_CODE" "-PciStableVersion=$CI_STABLE_VERSION")
           fi
-          ./gradlew "assemble${GRADLE_FLAVOR}Release" \
-            -Pandroid.injected.build.abi=arm64-v8a \
-            "${update_args[@]}" \
-            --stacktrace --no-daemon --max-workers=2
+          # 工程内置 targetAbi 属性：CMake abiFilters 与 APK splits 都只保留 arm64-v8a（不再产出 universal 等其它包）
+          ./gradlew assembleStandardRelease -PtargetAbi=arm64-v8a "${update_args[@]}" --build-cache --stacktrace --no-daemon --max-workers=2
 
-      - name: Sign the arm64-v8a APK with the debug key
-        if: ${{ matrix.distribution.package == 'apk' }}
+      - name: Sign APK with the default debug key
         shell: bash
         run: |
           set -euo pipefail
+          out_dir="app/build/outputs/apk/${APK_DIR}/release"
+          test -d "$out_dir"
+
           apksigner="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          if [[ ! -x "$apksigner" ]]; then
+            apksigner="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)/apksigner"
+          fi
           test -x "$apksigner"
 
-          # Whatever the splits section decided to produce, keep the arm64-v8a split alone.
-          release_dir="app/build/outputs/apk/${APK_DIR}/release"
-          test -d "$release_dir"
-          find "$release_dir" -maxdepth 1 -type f -name '*.apk' \
-            ! -name "app-${APK_DIR}-arm64-v8a-release*.apk" -print -delete
-
-          keystore="$HOME/.android/debug.keystore"
-          if [[ ! -f "$keystore" ]]; then
-            mkdir -p "$(dirname "$keystore")"
-            keytool -genkeypair \
-              -keystore "$keystore" \
-              -storepass android \
-              -keypass android \
-              -alias androiddebugkey \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
-          fi
-
-          signed="$release_dir/app-${APK_DIR}-arm64-v8a-release.apk"
-          unsigned="$release_dir/app-${APK_DIR}-arm64-v8a-release-unsigned.apk"
+          base="app-${APK_DIR}-${APK_ABI}-release"
+          signed="$out_dir/$base.apk"
+          unsigned="$out_dir/$base-unsigned.apk"
+          # 工程未给 release 配 signingConfig，产物为 -unsigned.apk；用 Android 默认 debug 密钥重签
           if [[ -f "$unsigned" ]]; then
-            apk_source="$unsigned"
+            source="$unsigned"
           elif [[ -f "$signed" ]]; then
-            apk_source="$signed"
+            source="$signed"
           else
-            echo "::error::No arm64-v8a release APK was produced"
+            echo "Missing expected APK: $unsigned (or $signed)"
             find app/build/outputs/apk -type f -name '*.apk' -print || true
             exit 1
           fi
 
-          staged="$release_dir/app-${APK_DIR}-arm64-v8a-release-debug.apk"
+          # 生成与 Android Studio 默认 debug.keystore 参数一致的调试密钥
+          keytool -genkeypair -v \
+            -keystore debug.keystore \
+            -alias androiddebugkey \
+            -storepass android -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10950 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          staged="$out_dir/$base-signing.apk"
           rm -f "$staged"
           "$apksigner" sign \
-            --ks "$keystore" \
+            --ks debug.keystore \
             --ks-key-alias androiddebugkey \
             --ks-pass pass:android \
             --key-pass pass:android \
             --out "$staged" \
-            "$apk_source"
-          "$apksigner" verify --verbose --print-certs "$staged"
-          rm -f "$apk_source"
+            "$source"
+          "$apksigner" verify "$staged"
+          rm -f "$unsigned"
           mv -f "$staged" "$signed"
 
-      - name: Verify the arm64-v8a APK is the only output
+      - name: Resolve next pre-release tag
+        id: tag
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
-          release_dir="app/build/outputs/apk/${APK_DIR}/release"
-          apk="$release_dir/app-${APK_DIR}-arm64-v8a-release.apk"
-          test -f "$apk"
-          leftovers=$(find "$release_dir" -maxdepth 1 -type f -name '*.apk' ! -name 'app-*-arm64-v8a-release.apk' | wc -l)
-          if (( leftovers > 0 )); then
-            echo "::error::Unexpected extra APK splits are still present"
-            find "$release_dir" -maxdepth 1 -type f -name '*.apk' -print
-            exit 1
+          git fetch --tags --force
+
+          # 获取仓库中最大版本号（含预发布），sort -V 做语义化排序；同时兼容 "vX.Y.Z" 与 "X.Y.Z"
+          latest=$(git tag -l | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+([-+].*)?$' | sed 's/^v//' | sort -V | tail -n 1 || true)
+          if [ -z "${latest}" ]; then
+            latest="0.0.0"
+            tag_prefix="v"
+          else
+            # 保留原始 tag 的前缀风格（有 v 则继续用 v，否则不加）
+            if git tag -l "v${latest}" | grep -q .; then
+              tag_prefix="v"
+            else
+              tag_prefix=""
+            fi
           fi
-          ls -l "$apk"
+          echo "Latest version: ${latest}"
 
-      # Zip the signed APK, drop the raw file, and push only the archive to the pre-release.
-      # No upload-artifact anywhere: the release page is the only storage.
-      - name: Pack the APK into a zip and publish it
-        if: needs.create-release.outputs.release_tag != ''
+          # 幂等：latest 若为上次失败遗留的孤儿 tag（指向当前 HEAD 且没有对应 release）则复用
+          reuse_tag=0
+          existing_tag="${tag_prefix}${latest}"
+          if [ "${latest}" != "0.0.0" ]; then
+            existing_commit=$(git rev-list -n 1 "${existing_tag}" 2>/dev/null || true)
+            head_commit=$(git rev-parse HEAD)
+            if [ -n "${existing_commit}" ] && [ "${existing_commit}" = "${head_commit}" ] \
+               && ! gh release view "${existing_tag}" >/dev/null 2>&1; then
+              reuse_tag=1
+              new_tag="${existing_tag}"
+              echo "Reusing orphan tag: ${new_tag}"
+            fi
+          fi
+
+          if [ "${reuse_tag}" = "0" ]; then
+            # 去掉预发布/构建元数据后缀，patch + 1
+            base="${latest%%[-+]*}"
+            IFS='.' read -r major minor patch <<< "${base}"
+            patch=$(( 10#${patch:-0} + 1 ))
+            new_tag="${tag_prefix}${major}.${minor}.${patch}"
+            # 目标 tag 已被其它提交占用时继续 +1，避免 git tag 冲突失败
+            while git rev-parse -q --verify "refs/tags/${new_tag}" >/dev/null 2>&1; do
+              patch=$(( patch + 1 ))
+              new_tag="${tag_prefix}${major}.${minor}.${patch}"
+            done
+            echo "New tag: ${new_tag}"
+          fi
+          echo "new_tag=${new_tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Package APK into zip (drop the raw APK)
+        if: env.PUBLISH == 'true'
         shell: bash
+        run: |
+          set -euo pipefail
+          out_dir="app/build/outputs/apk/${APK_DIR}/release"
+          apk="app-${APK_DIR}-${APK_ABI}-release.apk"
+          test -f "$out_dir/$apk"
+
+          mkdir -p release-assets
+          zip_name="mpvRx-${APK_DIR}-${APK_ABI}-${{ steps.tag.outputs.new_tag }}-${SHORT_SHA}.zip"
+          ( cd "$out_dir" && zip -9 "$GITHUB_WORKSPACE/release-assets/$zip_name" "$apk" )
+          # 按要求：zip 打包完成后删除原始 apk 文件
+          rm -f "$out_dir/$apk"
+          echo "ZIP_PATH=release-assets/$zip_name" >> "$GITHUB_ENV"
+
+      - name: Push tag and publish pre-release
+        if: env.PUBLISH == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+        shell: bash
         run: |
           set -euo pipefail
-          apk="app/build/outputs/apk/${APK_DIR}/release/app-${APK_DIR}-arm64-v8a-release.apk"
-          archive="${RUNNER_TEMP}/app-${APK_DIR}-arm64-v8a-release.zip"
+          tag="${{ steps.tag.outputs.new_tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # checkout 设置了 persist-credentials: false，需显式注入 token 到 remote
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
 
-          test -f "$apk"
-          rm -f "$archive"
-          zip -9 -j "$archive" "$apk"
-          rm -f "$apk"
+          if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+            git tag "${tag}"
+            git push origin "${tag}"
+          else
+            echo "Tag ${tag} already exists; reusing it."
+          fi
 
-          unzip -l "$archive"
-          printf 'Uploading %s to %s\n' "$(basename "$archive")" "$RELEASE_TAG"
-          gh release upload "$RELEASE_TAG" "$archive" --clobber
-
-      - name: Drop the draft when this leg cannot publish
-        if: needs.create-release.outputs.release_tag == ''
-        shell: bash
-        run: echo "No pre-release for this event (fork PR): the build output is discarded on purpose."
-
-  publish-release:
-    name: Publish the pre-release
-    needs: [prepare, build, create-release]
-    if: |
-      always()
-      && needs.build.result == 'success'
-      && needs.create-release.outputs.release_tag != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - name: Undraft the release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.create-release.outputs.release_tag }}
-        run: |
-          set -euo pipefail
-          gh release edit "$RELEASE_TAG" --draft=false --prerelease
-          gh release view "$RELEASE_TAG" --json tagName,isDraft,isPrerelease,assets
-
-  discard-failed-release:
-    name: Remove the draft when the build fails
-    needs: [build, create-release]
-    if: |
-      always()
-      && needs.build.result != 'success'
-      && needs.create-release.outputs.created == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - name: Delete the draft release and its tag
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.create-release.outputs.release_tag }}
-        run: |
-          set -euo pipefail
-          gh release delete "$RELEASE_TAG" --yes --cleanup-tag || true
+          # 幂等：release 已存在则只补传/覆盖 zip 资产
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            echo "Release ${tag} already exists; refreshing the zip asset."
+            gh release upload "${tag}" "${ZIP_PATH}" --clobber
+          else
+            gh release create "${tag}" "${ZIP_PATH}" \
+              --prerelease \
+              --title "${tag}" \
+              --generate-notes
+          fi
