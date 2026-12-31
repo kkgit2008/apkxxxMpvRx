@@ -6,10 +6,6 @@ on:
       - master
   pull_request:
   workflow_dispatch:
-    inputs:
-      rollback_sha:
-        description: Optional full SHA of an older master commit to rebuild as a CI rollback
-        type: string
 
 permissions:
   contents: read
@@ -19,78 +15,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  prepare:
-    name: Resolve build source and CI version
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      source_sha: ${{ steps.source.outputs.source_sha }}
-      ci_code: ${{ steps.source.outputs.ci_code }}
-      stable_version: ${{ steps.source.outputs.stable_version }}
-      source_version: ${{ steps.source.outputs.source_version }}
-    steps:
-      - uses: actions/checkout@v7
-        if: github.repository == 'Riteshp2001/mpvRx' && github.ref == 'refs/heads/master'
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Allocate the CI version in master's next stable band
-        id: source
-        env:
-          ROLLBACK_SHA: ${{ inputs.rollback_sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_REPOSITORY" != Riteshp2001/mpvRx || "$GITHUB_REF" != refs/heads/master ]]; then
-            test -z "$ROLLBACK_SHA" || { echo "::error::Rollbacks can only be dispatched on the official master branch"; exit 1; }
-            echo "source_sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          code=$(sed -nE 's/^val releaseVersionCode = ([0-9_]+)$/\1/p' app/build.gradle.kts | tr -d _)
-          band=$(sed -nE 's/^val versionCodeBandSize = ([0-9_]+)$/\1/p' app/build.gradle.kts | tr -d _)
-          version_pattern='s/^[[:space:]]+versionName = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p'
-          stable_version=$(sed -nE "$version_pattern" app/build.gradle.kts)
-          if [[ ! "$code" =~ ^[0-9]+$ || ! "$band" =~ ^[0-9]+$ || -z "$stable_version" ]]; then
-            echo "::error::Could not read the stable version band from app/build.gradle.kts"
-            exit 1
-          fi
-          if (( GITHUB_RUN_NUMBER < 1 || GITHUB_RUN_NUMBER >= band )); then
-            echo "::error::CI run number no longer fits in the stable version band"
-            exit 1
-          fi
-
-          source_sha="$GITHUB_SHA"
-          if [[ -n "$ROLLBACK_SHA" ]]; then
-            if [[ ! "$ROLLBACK_SHA" =~ ^[0-9a-f]{40}$ ]] ||
-               ! git merge-base --is-ancestor "$ROLLBACK_SHA" "$GITHUB_SHA"; then
-              echo "::error::Choose a full SHA already on master"
-              exit 1
-            fi
-            if ! git grep -q 'ciUpdateBaseCode' "$ROLLBACK_SHA" -- app/build.gradle.kts; then
-              echo "::error::That commit predates CI update versioning"
-              exit 1
-            fi
-            if ! git diff --quiet "$ROLLBACK_SHA" "$GITHUB_SHA" -- app/schemas; then
-              echo "::error::That commit uses a different app database schema"
-              exit 1
-            fi
-            source_sha="$ROLLBACK_SHA"
-          fi
-          source_version=$(git show "$source_sha:app/build.gradle.kts" | sed -nE "$version_pattern")
-          test -n "$source_version"
-          {
-            echo "source_sha=$source_sha"
-            echo "ci_code=$((code * band + band - 1 + GITHUB_RUN_NUMBER))"
-            echo "stable_version=$stable_version"
-            echo "source_version=$source_version"
-          } >> "$GITHUB_OUTPUT"
-
   build-and-release:
-    ### 单 job 直通：构建 standard arm64-v8a → debug 默认签名 → zip（删原 apk）→ 直接传 pre-release，全程不经 artifact
+    ### 单 job 直通：构建 standard arm64-v8a → debug 稳定签名 → zip（删原 apk）→ bump tag → 直传 pre-release，全程不经 artifact
+    ### 发布条件：本仓库 master 的 push / 手动 dispatch；PR 只构建验证。
+    ### 注意：这里不能用官方仓库的 ci_code 门禁——那套版本号分配只在 Riteshp2001/mpvRx 上生效，
+    ### 在 fork 里 ci_code 恒为空，发布步骤会被全部跳过（这正是上一版"构建成功却不发布"的原因）。
     name: Build standard arm64-v8a APK and publish pre-release
-    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -98,21 +28,15 @@ jobs:
     env:
       APK_DIR: standard
       APK_ABI: arm64-v8a
-      CI_UPDATE_CODE: ${{ needs.prepare.outputs.ci_code }}
-      CI_STABLE_VERSION: ${{ needs.prepare.outputs.stable_version }}
-      # 仅官方仓库 master 的 push（非 rollback 重建）才打 tag / 发布；PR 与 fork 只做构建验证
-      PUBLISH: ${{ needs.prepare.outputs.ci_code != '' && (github.event_name != 'workflow_dispatch' || inputs.rollback_sha == '') }}
+      PUBLISH: ${{ github.repository == 'kkgit2008/apkxxxMpvRx' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
-          # 版本号、BuildConfig.GIT_COUNT 与 tag 计算都需要完整历史
+          # tag 计算、BuildConfig.GIT_COUNT 都需要完整历史（含 tags）
           fetch-depth: 0
-          persist-credentials: false
 
       - name: Generate build metadata
-        id: metadata
         shell: bash
         run: |
           set -euo pipefail
@@ -124,9 +48,8 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      ### 报错修复：CMake 会克隆 tinyasr 并用 cargo 按 Android target 编译（见 src/main/cpp/CMakeLists.txt）。
+      ### 报错修复：CMake 会克隆 tinyasr 并用 cargo 按 Android target 编译（src/main/cpp/CMakeLists.txt）。
       ### ubuntu runner 自带 cargo 但不带 Android rustup target，缺这一步必然在 configureCMake 阶段失败。
-      ### 此步骤与上游绿色 build.yml 对齐，之前被误删。
       - name: Install TinyASR Android targets
         run: rustup target add aarch64-linux-android thumbv7neon-linux-androideabi i686-linux-android x86_64-linux-android
 
@@ -146,12 +69,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          update_args=()
-          if [[ -n "$CI_UPDATE_CODE" ]]; then
-            update_args+=("-PciUpdateBaseCode=$CI_UPDATE_CODE" "-PciStableVersion=$CI_STABLE_VERSION")
-          fi
-          # 工程内置 targetAbi 属性：CMake abiFilters 与 APK splits 都只保留 arm64-v8a（不再产出 universal 等其它包）
-          ./gradlew assembleStandardRelease -PtargetAbi=arm64-v8a "${update_args[@]}" --build-cache --stacktrace --no-daemon --max-workers=2
+          # 工程内置 targetAbi 属性：CMake abiFilters 与 APK splits 都只保留 arm64-v8a（不产 universal 等其它包）
+          ./gradlew assembleStandardRelease -PtargetAbi=arm64-v8a --build-cache --stacktrace --no-daemon --max-workers=2
 
       - name: Sign APK with the default debug key
         shell: bash
@@ -169,7 +88,6 @@ jobs:
           base="app-${APK_DIR}-${APK_ABI}-release"
           signed="$out_dir/$base.apk"
           unsigned="$out_dir/$base-unsigned.apk"
-          # 工程未给 release 配 signingConfig，产物为 -unsigned.apk；用 Android 默认 debug 密钥重签
           if [[ -f "$unsigned" ]]; then
             source="$unsigned"
           elif [[ -f "$signed" ]]; then
@@ -180,13 +98,19 @@ jobs:
             exit 1
           fi
 
-          # 生成与 Android Studio 默认 debug.keystore 参数一致的调试密钥
-          keytool -genkeypair -v \
-            -keystore debug.keystore \
-            -alias androiddebugkey \
-            -storepass android -keypass android \
-            -keyalg RSA -keysize 2048 -validity 10950 \
-            -dname "CN=Android Debug,O=Android,C=US"
+          # 优先用仓库根目录提交的稳定 debug 密钥（各版本可覆盖安装）；
+          # 没有提交时退化为本次临时生成的默认参数 debug 密钥（Android 默认参数：androiddebugkey/android）。
+          if [[ -f debug.keystore ]]; then
+            echo "Using the committed stable debug keystore"
+          else
+            echo "Committed debug.keystore not found; generating an ephemeral default debug key"
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -alias androiddebugkey \
+              -storepass android -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10950 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
           staged="$out_dir/$base-signing.apk"
           rm -f "$staged"
@@ -205,7 +129,7 @@ jobs:
         id: tag
         if: env.PUBLISH == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
@@ -262,20 +186,20 @@ jobs:
         run: |
           set -euo pipefail
           out_dir="app/build/outputs/apk/${APK_DIR}/release"
-          apk="app-${APK_DIR}-${APK_ABI}-release.apk"
-          test -f "$out_dir/$apk"
+          apk="$out_dir/app-${APK_DIR}-${APK_ABI}-release.apk"
+          test -f "$apk"
 
           mkdir -p release-assets
           zip_name="mpvRx-${APK_DIR}-${APK_ABI}-${{ steps.tag.outputs.new_tag }}-${SHORT_SHA}.zip"
-          ( cd "$out_dir" && zip -9 "$GITHUB_WORKSPACE/release-assets/$zip_name" "$apk" )
+          ( cd "$out_dir" && zip -9 "$GITHUB_WORKSPACE/release-assets/$zip_name" "$(basename "$apk")" )
           # 按要求：zip 打包完成后删除原始 apk 文件
-          rm -f "$out_dir/$apk"
+          rm -f "$apk"
           echo "ZIP_PATH=release-assets/$zip_name" >> "$GITHUB_ENV"
 
       - name: Push tag and publish pre-release
         if: env.PUBLISH == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
@@ -283,8 +207,7 @@ jobs:
           tag="${{ steps.tag.outputs.new_tag }}"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          # checkout 设置了 persist-credentials: false，需显式注入 token 到 remote
-          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git remote set-url origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git"
 
           if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
             git tag "${tag}"
