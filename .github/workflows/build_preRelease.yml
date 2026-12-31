@@ -222,7 +222,6 @@ jobs:
             gh release upload "${tag}" "${ZIP_PATH}" --clobber
           else
             gh release create "${tag}" "${ZIP_PATH}" \
-              --prerelease \
               --title "${tag}" \
               --generate-notes
           fi
