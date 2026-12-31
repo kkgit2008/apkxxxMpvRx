@@ -3,20 +3,6 @@
 name: Build-此工作流消耗额度很高！
 
 on:
-  push:
-    branches:
-      - master
-    paths-ignore:
-      - '*.md'
-      - '**/*.md'
-      - 'website/**'
-      - 'fastlane/**'
-  pull_request:
-    paths-ignore:
-      - '*.md'
-      - '**/*.md'
-      - 'website/**'
-      - 'fastlane/**'
   workflow_dispatch:
     inputs:
       rollback_sha:
